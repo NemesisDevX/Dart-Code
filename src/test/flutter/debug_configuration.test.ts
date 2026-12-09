@@ -100,6 +100,46 @@ describe(`flutter run debugger`, () => {
 			ensureArrayContainsArray(resolvedConfig.toolArgs!, ["--host-vmservice-port", "12345"]);
 		});
 
+		it("resolves debug behavior options from launch config and settings", async () => {
+			// Launch.json values take precedence for the ?? options, and the
+			// dart.* settings supply the defaults consumed by the debug adapter.
+			const fromLaunchConfig = await getResolvedDebugConfiguration({
+				deviceId: flutterTestDeviceId,
+				program: fsPath(flutterHelloWorldMainFile),
+				debugSdkLibraries: true,
+				debugExternalPackageLibraries: true,
+			});
+			assert.equal(fromLaunchConfig.debugSdkLibraries, true);
+			assert.equal(fromLaunchConfig.debugExternalPackageLibraries, true);
+
+			await setConfigForTest("dart", "debugSdkLibraries", true);
+			await setConfigForTest("dart", "debugExternalPackageLibraries", true);
+			const fromSettings = await getResolvedDebugConfiguration({
+				deviceId: flutterTestDeviceId,
+				program: fsPath(flutterHelloWorldMainFile),
+			});
+			assert.equal(fromSettings.debugSdkLibraries, true);
+			assert.equal(fromSettings.debugExternalPackageLibraries, true);
+
+			// Getter options default to true from the dart.* settings, and an
+			// explicit false setting is reflected in the resolved config.
+			const getterDefaults = await getResolvedDebugConfiguration({
+				deviceId: flutterTestDeviceId,
+				program: fsPath(flutterHelloWorldMainFile),
+			});
+			assert.equal(getterDefaults.evaluateGettersInDebugViews, true);
+			assert.equal(getterDefaults.showGettersInDebugViews, true);
+
+			await setConfigForTest("dart", "evaluateGettersInDebugViews", false);
+			await setConfigForTest("dart", "showGettersInDebugViews", false);
+			const gettersDisabled = await getResolvedDebugConfiguration({
+				deviceId: flutterTestDeviceId,
+				program: fsPath(flutterHelloWorldMainFile),
+			});
+			assert.equal(gettersDisabled.evaluateGettersInDebugViews, false);
+			assert.equal(gettersDisabled.showGettersInDebugViews, false);
+		});
+
 		it("when attaching with flutterAttachAdditionalArgs", async () => {
 			await setConfigForTest("dart", "flutterAttachAdditionalArgs", ["--fake-attach-arg"]);
 			const resolvedConfig = await getAttachConfiguration({

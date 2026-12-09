@@ -7,7 +7,7 @@ import { fsPath } from "../../shared/utils/fs";
 import { waitFor } from "../../shared/utils/promises";
 import { DartDebugClient } from "../dart_debug_client";
 import { createDebugClient, ensureFrameCategories, ensureMapEntries, ensureNoVariable, ensureVariable, ensureVariableEvaluateName, ensureVariableWithIndex, flutterTestDeviceId, flutterTestDeviceIsWeb, isExternalPackage, isLocalPackage, isSdkFrame, isUserCode, killFlutterTester, startDebugger, waitAllThrowIfTerminates } from "../debug_helpers";
-import { activateWithoutAnalysis, deferUntilLast, delay, flutterHelloWorldBrokenFile, flutterHelloWorldGettersFile, flutterHelloWorldMainFile, flutterHelloWorldThrowInExternalPackageFile, flutterHelloWorldThrowInLocalPackageFile, flutterHelloWorldThrowInSdkFile, getDefinition, getPackages, myPackageFolder, openFile, positionOf, privateApi, setConfigForTest, uriFor, waitForResult, watchPromise } from "../helpers";
+import { activateWithoutAnalysis, deferUntilLast, delay, flutterHelloWorldBrokenFile, flutterHelloWorldGettersFile, flutterHelloWorldMainFile, flutterHelloWorldThrowInExternalPackageFile, flutterHelloWorldThrowInLocalPackageFile, flutterHelloWorldThrowInSdkFile, getPackages, myPackageFolder, openFile, positionOf, privateApi, setConfigForTest, waitForResult, watchPromise } from "../helpers";
 
 const deviceName = flutterTestDeviceIsWeb ? "Chrome" : "Flutter test device";
 
@@ -214,40 +214,28 @@ describe(`flutter run debugger (launch on ${flutterTestDeviceId})`, () => {
 
 	it("stops at a breakpoint in an external package");
 
-	it("steps into the SDK and marks SDK frames debuggable when debugSdkLibraries is true", async function () {
+	// These tests verify the stack-frame marking (source.origin and
+	// presentationHint) the debug adapter sends for SDK, external-package, and
+	// local-package frames. Step-into behaviour for the same flags is covered
+	// upstream in dap_adapters (debug_breakpoints_test.dart), so these launch
+	// straight into the thrown exception like the equivalent dart_cli tests.
+	// See https://github.com/Dart-Code/Dart-Code/issues/6544.
+	it("correctly marks debuggable SDK frames when debugSdkLibraries is true", async function () {
 		if (flutterTestDeviceIsWeb)
 			return this.skip(); // Web doesn't support setLibraryDebuggable
 
 		await openFile(flutterHelloWorldThrowInSdkFile);
-		// Get location for `print`
-		const printCall = positionOf("pri^nt(");
-		const printDef = await getDefinition(printCall);
-		const expectedPrintDefinitionPath = fsPath(uriFor(printDef));
 		const config = await startDebugger(dc, flutterHelloWorldThrowInSdkFile, { debugSdkLibraries: true });
-		await dc.hitBreakpoint(config, {
-			line: printCall.line + 1,
-			path: fsPath(flutterHelloWorldThrowInSdkFile),
-		});
 		await waitAllThrowIfTerminates(dc,
-			dc.assertStoppedLocation("step", {
-				path: expectedPrintDefinitionPath,
-			}).then((response) => {
-				// Ensure the top stack frame matches
-				const frame = response.body.stackFrames[0];
-				assert.equal(frame.name, "print");
-				dc.assertPath(frame.source!.path, expectedPrintDefinitionPath);
-				assert.equal(frame.source!.name, "dart:core/print.dart");
-			}),
-			dc.stepIn(),
-		);
-
-		await waitAllThrowIfTerminates(dc,
+			dc.waitForEvent("initialized")
+				.then(() => dc.setExceptionBreakpointsRequest({ filters: ["All"] }))
+				.then(() => dc.configurationDoneRequest()),
 			dc.waitForStop().then(async () => {
 				const stack = await dc.getStack();
 				ensureFrameCategories(stack.body.stackFrames.filter(isSdkFrame), undefined, "from the SDK");
 				ensureFrameCategories(stack.body.stackFrames.filter(isUserCode), undefined, undefined);
 			}),
-			dc.setExceptionBreakpointsRequest({ filters: ["All"] }).then(() => dc.resume()),
+			dc.launch(config),
 		);
 
 		await waitAllThrowIfTerminates(dc,
@@ -256,34 +244,22 @@ describe(`flutter run debugger (launch on ${flutterTestDeviceId})`, () => {
 		);
 	});
 
-	it("does not step into the SDK and marks SDK frames non-debuggable when debugSdkLibraries is false", async function () {
+	it("correctly marks non-debuggable SDK frames when debugSdkLibraries is false", async function () {
 		if (flutterTestDeviceIsWeb)
 			return this.skip(); // Web doesn't support setLibraryDebuggable
 
 		await openFile(flutterHelloWorldThrowInSdkFile);
-		// Get location for `print`
-		const printCall = positionOf("pri^nt(");
 		const config = await startDebugger(dc, flutterHelloWorldThrowInSdkFile, { debugSdkLibraries: false });
-		await dc.hitBreakpoint(config, {
-			line: printCall.line + 1,
-			path: fsPath(flutterHelloWorldThrowInSdkFile),
-		});
 		await waitAllThrowIfTerminates(dc,
-			dc.assertStoppedLocation("step", {
-				// Ensure we stayed in the current file
-				path: fsPath(flutterHelloWorldThrowInSdkFile),
-			}),
-			dc.stepIn(),
-		);
-
-		// Resume into the SDK assert failure and check the SDK frames are marked non-debuggable.
-		await waitAllThrowIfTerminates(dc,
+			dc.waitForEvent("initialized")
+				.then(() => dc.setExceptionBreakpointsRequest({ filters: ["All"] }))
+				.then(() => dc.configurationDoneRequest()),
 			dc.waitForStop().then(async () => {
 				const stack = await dc.getStack();
 				ensureFrameCategories(stack.body.stackFrames.filter(isSdkFrame), "deemphasize", "from the SDK");
 				ensureFrameCategories(stack.body.stackFrames.filter(isUserCode), undefined, undefined);
 			}),
-			dc.setExceptionBreakpointsRequest({ filters: ["All"] }).then(() => dc.resume()),
+			dc.launch(config),
 		);
 
 		await waitAllThrowIfTerminates(dc,
@@ -292,52 +268,20 @@ describe(`flutter run debugger (launch on ${flutterTestDeviceId})`, () => {
 		);
 	});
 
-	it("steps into external libraries and marks their frames debuggable when debugExternalPackageLibraries is true", async () => {
+	it("correctly marks debuggable external library frames when debugExternalPackageLibraries is true", async () => {
 		await openFile(flutterHelloWorldThrowInExternalPackageFile);
 		const config = await startDebugger(dc, flutterHelloWorldThrowInExternalPackageFile, { debugExternalPackageLibraries: true });
-
-		if (!flutterTestDeviceIsWeb) {
-			// Web doesn't support setLibraryDebuggable, so stepping is only checked on the test device.
-			// Get location for `http.read(`
-			const httpReadCall = positionOf("http.^read(");
-			const httpReadDef = await getDefinition(httpReadCall);
-			const expectedHttpReadDefinitionPath = fsPath(uriFor(httpReadDef));
-			await dc.hitBreakpoint(config, {
-				column: httpReadCall.character + 1,
-				line: httpReadCall.line + 1,
-				path: fsPath(flutterHelloWorldThrowInExternalPackageFile),
-			});
-			await waitAllThrowIfTerminates(dc,
-				dc.assertStoppedLocation("step", {
-					// Ensure we stepped into the external file
-					path: expectedHttpReadDefinitionPath,
-				}).then((response) => {
-					// Ensure the top stack frame matches
-					const frame = response.body.stackFrames[0];
-					assert.equal(frame.name, "read");
-					dc.assertPath(frame.source!.path, expectedHttpReadDefinitionPath);
-					assert.equal(frame.source!.name, "package:http/http.dart");
-				}),
-				dc.stepIn(),
-			);
-			// Break on all exceptions, then resume into the failed request.
-			await waitAllThrowIfTerminates(dc,
-				dc.waitForStop(),
-				dc.setExceptionBreakpointsRequest({ filters: ["All"] }).then(() => dc.resume()),
-			);
-		} else {
-			await waitAllThrowIfTerminates(dc,
-				dc.waitForEvent("initialized")
-					.then(() => dc.setExceptionBreakpointsRequest({ filters: ["All"] }))
-					.then(() => dc.configurationDoneRequest()),
-				dc.waitForStop(),
-				dc.launch(config),
-			);
-		}
-
-		const stack = await dc.getStack();
-		ensureFrameCategories(stack.body.stackFrames.filter(isExternalPackage), undefined, "from external packages");
-		ensureFrameCategories(stack.body.stackFrames.filter(isUserCode), undefined, undefined);
+		await waitAllThrowIfTerminates(dc,
+			dc.waitForEvent("initialized")
+				.then(() => dc.setExceptionBreakpointsRequest({ filters: ["All"] }))
+				.then(() => dc.configurationDoneRequest()),
+			dc.waitForStop().then(async () => {
+				const stack = await dc.getStack();
+				ensureFrameCategories(stack.body.stackFrames.filter(isExternalPackage), undefined, "from external packages");
+				ensureFrameCategories(stack.body.stackFrames.filter(isUserCode), undefined, undefined);
+			}),
+			dc.launch(config),
+		);
 
 		await waitAllThrowIfTerminates(dc,
 			dc.waitForEvent("terminated"),
@@ -345,43 +289,20 @@ describe(`flutter run debugger (launch on ${flutterTestDeviceId})`, () => {
 		);
 	});
 
-	it("does not step into external libraries and marks their frames non-debuggable when debugExternalPackageLibraries is false", async () => {
+	it("correctly marks non-debuggable external library frames when debugExternalPackageLibraries is false", async () => {
 		await openFile(flutterHelloWorldThrowInExternalPackageFile);
 		const config = await startDebugger(dc, flutterHelloWorldThrowInExternalPackageFile, { debugExternalPackageLibraries: false });
-
-		if (!flutterTestDeviceIsWeb) {
-			// Web doesn't support setLibraryDebuggable, so stepping is only checked on the test device.
-			// Get location for `http.read(`
-			const httpReadCall = positionOf("http.^read(");
-			await dc.hitBreakpoint(config, {
-				line: httpReadCall.line + 1,
-				path: fsPath(flutterHelloWorldThrowInExternalPackageFile),
-			});
-			await waitAllThrowIfTerminates(dc,
-				dc.assertStoppedLocation("step", {
-					// Ensure we stayed in the current file
-					path: fsPath(flutterHelloWorldThrowInExternalPackageFile),
-				}),
-				dc.stepIn(),
-			);
-			// Break on all exceptions, then resume into the failed request.
-			await waitAllThrowIfTerminates(dc,
-				dc.waitForStop(),
-				dc.setExceptionBreakpointsRequest({ filters: ["All"] }).then(() => dc.resume()),
-			);
-		} else {
-			await waitAllThrowIfTerminates(dc,
-				dc.waitForEvent("initialized")
-					.then(() => dc.setExceptionBreakpointsRequest({ filters: ["All"] }))
-					.then(() => dc.configurationDoneRequest()),
-				dc.waitForStop(),
-				dc.launch(config),
-			);
-		}
-
-		const stack = await dc.getStack();
-		ensureFrameCategories(stack.body.stackFrames.filter(isExternalPackage), "deemphasize", "from external packages");
-		ensureFrameCategories(stack.body.stackFrames.filter(isUserCode), undefined, undefined);
+		await waitAllThrowIfTerminates(dc,
+			dc.waitForEvent("initialized")
+				.then(() => dc.setExceptionBreakpointsRequest({ filters: ["All"] }))
+				.then(() => dc.configurationDoneRequest()),
+			dc.waitForStop().then(async () => {
+				const stack = await dc.getStack();
+				ensureFrameCategories(stack.body.stackFrames.filter(isExternalPackage), "deemphasize", "from external packages");
+				ensureFrameCategories(stack.body.stackFrames.filter(isUserCode), undefined, undefined);
+			}),
+			dc.launch(config),
+		);
 
 		await waitAllThrowIfTerminates(dc,
 			dc.waitForEvent("terminated"),
@@ -389,55 +310,24 @@ describe(`flutter run debugger (launch on ${flutterTestDeviceId})`, () => {
 		);
 	});
 
-	it("steps into a local library and marks its frames debuggable even when debugExternalPackageLibraries is false", async () => {
+	it("correctly marks debuggable local library frames even when debugExternalPackageLibraries is false", async () => {
 		await openFile(flutterHelloWorldThrowInLocalPackageFile);
 		const config = await startDebugger(dc, flutterHelloWorldThrowInLocalPackageFile, {
 			// Override this since it's not really open in the workspace.
 			additionalProjectPaths: [fsPath(myPackageFolder)],
 			debugExternalPackageLibraries: false,
 		});
-
-		if (!flutterTestDeviceIsWeb) {
-			// Web doesn't support setLibraryDebuggable, so stepping is only checked on the test device.
-			// Get location for `throwAnError()`
-			const throwAnErrorCall = positionOf("throwAn^Error(");
-			const throwAnErrorDef = await getDefinition(throwAnErrorCall);
-			const expectedThrowAnErrorDefinitionPath = fsPath(uriFor(throwAnErrorDef));
-			await dc.hitBreakpoint(config, {
-				line: throwAnErrorCall.line + 1,
-				path: fsPath(flutterHelloWorldThrowInLocalPackageFile),
-			});
-			await waitAllThrowIfTerminates(dc,
-				dc.assertStoppedLocation("step", {
-					// Ensure we stepped into the local package file
-					path: expectedThrowAnErrorDefinitionPath,
-				}).then((response) => {
-					// Ensure the top stack frame matches
-					const frame = response.body.stackFrames[0];
-					assert.equal(frame.name, "throwAnError");
-					dc.assertPath(frame.source!.path, expectedThrowAnErrorDefinitionPath);
-					assert.equal(frame.source!.name, "package:my_package/my_thing.dart");
-				}),
-				dc.stepIn(),
-			);
-			// Break on all exceptions, then resume into the error.
-			await waitAllThrowIfTerminates(dc,
-				dc.waitForStop(),
-				dc.setExceptionBreakpointsRequest({ filters: ["All"] }).then(() => dc.resume()),
-			);
-		} else {
-			await waitAllThrowIfTerminates(dc,
-				dc.waitForEvent("initialized")
-					.then(() => dc.setExceptionBreakpointsRequest({ filters: ["All"] }))
-					.then(() => dc.configurationDoneRequest()),
-				dc.waitForStop(),
-				dc.launch(config),
-			);
-		}
-
-		const stack = await dc.getStack();
-		ensureFrameCategories(stack.body.stackFrames.filter(isLocalPackage), undefined, undefined);
-		ensureFrameCategories(stack.body.stackFrames.filter(isUserCode), undefined, undefined);
+		await waitAllThrowIfTerminates(dc,
+			dc.waitForEvent("initialized")
+				.then(() => dc.setExceptionBreakpointsRequest({ filters: ["All"] }))
+				.then(() => dc.configurationDoneRequest()),
+			dc.waitForStop().then(async () => {
+				const stack = await dc.getStack();
+				ensureFrameCategories(stack.body.stackFrames.filter(isLocalPackage), undefined, undefined);
+				ensureFrameCategories(stack.body.stackFrames.filter(isUserCode), undefined, undefined);
+			}),
+			dc.launch(config),
+		);
 
 		await waitAllThrowIfTerminates(dc,
 			dc.waitForEvent("terminated"),
