@@ -13,6 +13,60 @@ describe(`flutter run debugger`, () => {
 	before("activate", () => activate(null));
 
 	describe("resolves the correct debug config", () => {
+
+		it("resolves debug SDK and external-package library flags using settings and explicit launch precedence", async () => {
+			await setConfigForTest("dart", "debugSdkLibraries", undefined);
+			await setConfigForTest("dart", "debugExternalPackageLibraries", undefined);
+			const defaults = await getResolvedDebugConfiguration({ program: fsPath(flutterHelloWorldMainFile) });
+			assert.ok(defaults);
+			assert.equal(defaults.debugSdkLibraries, false);
+			assert.equal(defaults.debugExternalPackageLibraries, false);
+
+			await setConfigForTest("dart", "debugSdkLibraries", true);
+			await setConfigForTest("dart", "debugExternalPackageLibraries", true);
+			const settings = await getResolvedDebugConfiguration({ program: fsPath(flutterHelloWorldMainFile) });
+			assert.ok(settings);
+			assert.equal(settings.debugSdkLibraries, true);
+			assert.equal(settings.debugExternalPackageLibraries, true);
+
+			// Explicit false must win over true in settings (these options use ??).
+			const launch = await getResolvedDebugConfiguration({
+				program: fsPath(flutterHelloWorldMainFile),
+				debugSdkLibraries: false,
+				debugExternalPackageLibraries: false,
+			});
+			assert.ok(launch);
+			assert.equal(launch.debugSdkLibraries, false);
+			assert.equal(launch.debugExternalPackageLibraries, false);
+		});
+
+		it("resolves getter visibility flags from settings and launch configuration", async () => {
+			await setConfigForTest("dart", "evaluateGettersInDebugViews", false);
+			await setConfigForTest("dart", "showGettersInDebugViews", false);
+			const defaults = await getResolvedDebugConfiguration({ program: fsPath(flutterHelloWorldMainFile) });
+			assert.ok(defaults);
+			assert.equal(defaults.evaluateGettersInDebugViews, false);
+			assert.equal(defaults.showGettersInDebugViews, false);
+
+			await setConfigForTest("dart", "evaluateGettersInDebugViews", true);
+			await setConfigForTest("dart", "showGettersInDebugViews", true);
+			const settings = await getResolvedDebugConfiguration({ program: fsPath(flutterHelloWorldMainFile) });
+			assert.ok(settings);
+			assert.equal(settings.evaluateGettersInDebugViews, true);
+			assert.equal(settings.showGettersInDebugViews, true);
+
+			await setConfigForTest("dart", "evaluateGettersInDebugViews", false);
+			await setConfigForTest("dart", "showGettersInDebugViews", false);
+			const launch = await getResolvedDebugConfiguration({
+				program: fsPath(flutterHelloWorldMainFile),
+				evaluateGettersInDebugViews: true,
+				showGettersInDebugViews: true,
+			});
+			assert.ok(launch);
+			assert.equal(launch.evaluateGettersInDebugViews, true);
+			assert.equal(launch.showGettersInDebugViews, true);
+		});
+
 		it("for a simple script", async () => {
 			const resolvedConfig = await getResolvedDebugConfiguration({
 				args: ["--foo"],
@@ -98,46 +152,6 @@ describe(`flutter run debugger`, () => {
 			});
 
 			ensureArrayContainsArray(resolvedConfig.toolArgs!, ["--host-vmservice-port", "12345"]);
-		});
-
-		it("resolves debug behavior options from launch config and settings", async () => {
-			// Launch.json values take precedence for the ?? options, and the
-			// dart.* settings supply the defaults consumed by the debug adapter.
-			const fromLaunchConfig = await getResolvedDebugConfiguration({
-				deviceId: flutterTestDeviceId,
-				program: fsPath(flutterHelloWorldMainFile),
-				debugSdkLibraries: true,
-				debugExternalPackageLibraries: true,
-			});
-			assert.equal(fromLaunchConfig.debugSdkLibraries, true);
-			assert.equal(fromLaunchConfig.debugExternalPackageLibraries, true);
-
-			await setConfigForTest("dart", "debugSdkLibraries", true);
-			await setConfigForTest("dart", "debugExternalPackageLibraries", true);
-			const fromSettings = await getResolvedDebugConfiguration({
-				deviceId: flutterTestDeviceId,
-				program: fsPath(flutterHelloWorldMainFile),
-			});
-			assert.equal(fromSettings.debugSdkLibraries, true);
-			assert.equal(fromSettings.debugExternalPackageLibraries, true);
-
-			// Getter options default to true from the dart.* settings, and an
-			// explicit false setting is reflected in the resolved config.
-			const getterDefaults = await getResolvedDebugConfiguration({
-				deviceId: flutterTestDeviceId,
-				program: fsPath(flutterHelloWorldMainFile),
-			});
-			assert.equal(getterDefaults.evaluateGettersInDebugViews, true);
-			assert.equal(getterDefaults.showGettersInDebugViews, true);
-
-			await setConfigForTest("dart", "evaluateGettersInDebugViews", false);
-			await setConfigForTest("dart", "showGettersInDebugViews", false);
-			const gettersDisabled = await getResolvedDebugConfiguration({
-				deviceId: flutterTestDeviceId,
-				program: fsPath(flutterHelloWorldMainFile),
-			});
-			assert.equal(gettersDisabled.evaluateGettersInDebugViews, false);
-			assert.equal(gettersDisabled.showGettersInDebugViews, false);
 		});
 
 		it("when attaching with flutterAttachAdditionalArgs", async () => {
