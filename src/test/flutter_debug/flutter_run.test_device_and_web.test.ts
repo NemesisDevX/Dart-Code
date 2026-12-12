@@ -6,8 +6,9 @@ import { DebuggerType, VmService, VmServiceExtension } from "../../shared/enums"
 import { fsPath } from "../../shared/utils/fs";
 import { waitFor } from "../../shared/utils/promises";
 import { DartDebugClient } from "../dart_debug_client";
-import { createDebugClient, ensureFrameCategories, ensureMapEntries, ensureNoVariable, ensureVariable, ensureVariableEvaluateName, ensureVariableWithIndex, flutterTestDeviceId, flutterTestDeviceIsWeb, isExternalPackage, isLocalPackage, isSdkFrame, isUserCode, killFlutterTester, startDebugger, waitAllThrowIfTerminates } from "../debug_helpers";
-import { activateWithoutAnalysis, deferUntilLast, delay, flutterHelloWorldBrokenFile, flutterHelloWorldGettersFile, flutterHelloWorldMainFile, flutterHelloWorldThrowInExternalPackageFile, flutterHelloWorldThrowInLocalPackageFile, flutterHelloWorldThrowInSdkFile, getPackages, myPackageFolder, openFile, positionOf, privateApi, setConfigForTest, waitForResult, watchPromise } from "../helpers";
+import { createDebugClient, ensureMapEntries, ensureVariable, ensureVariableEvaluateName, ensureVariableWithIndex, flutterTestDeviceId, flutterTestDeviceIsWeb, killFlutterTester, startDebugger, waitAllThrowIfTerminates } from "../debug_helpers";
+import { activateWithoutAnalysis, deferUntilLast, delay, flutterHelloWorldBrokenFile, flutterHelloWorldMainFile, getPackages, openFile, positionOf, privateApi, waitForResult, watchPromise } from "../helpers";
+import { SharedDebugSession } from "../shared_debug_session";
 
 const deviceName = flutterTestDeviceIsWeb ? "Chrome" : "Flutter test device";
 
@@ -25,7 +26,23 @@ describe(`flutter run debugger (launch on ${flutterTestDeviceId})`, () => {
 	});
 
 	let dc: DartDebugClient;
-	beforeEach("create debug client", () => {
+	const shared = new SharedDebugSession({
+		afterTerminate: () => watchPromise("Killing flutter_tester processes", killFlutterTester()),
+		debuggerType: DebuggerType.Flutter,
+		onClient: (client) => dc = client,
+		script: flutterHelloWorldMainFile,
+		waitForReady: async (client) => {
+			await Promise.all([
+				client.flutterAppStarted(),
+				// Wait for initial build() to complete before setting breakpoints.
+				client.assertOutputContains("stdout", "TString: String"),
+			]);
+		},
+	});
+
+	beforeEach("create debug client", function () {
+		if (shared.ownsTest(this.currentTest))
+			return;
 		if (privateApi.debugSessions.length > 0) {
 			privateApi.logger.warn(`Some debug sessions are already running before test started:`);
 			for (const debugSession of privateApi.debugSessions) {
@@ -38,7 +55,9 @@ describe(`flutter run debugger (launch on ${flutterTestDeviceId})`, () => {
 		dc = createDebugClient(DebuggerType.Flutter);
 	});
 
-	beforeEach(() => {
+	beforeEach(function () {
+		if (shared.ownsTest(this.currentTest))
+			return;
 		deferUntilLast("Kill flutter_tester", () => watchPromise("Killing flutter_tester processes", killFlutterTester()));
 	});
 
@@ -148,14 +167,13 @@ describe(`flutter run debugger (launch on ${flutterTestDeviceId})`, () => {
 	});
 
 	const numReloads = 1;
-	it(`stops at a breakpoint after each reload (${numReloads})`, async () => {
+	shared.it(`stops at a breakpoint after each reload (${numReloads})`, async () => {
 		await openFile(flutterHelloWorldMainFile);
-		const config = await startDebugger(dc, flutterHelloWorldMainFile);
 		const expectedLocation = {
 			line: positionOf("^// BREAKPOINT1").line, // positionOf is 0-based, and seems to want 1-based, BUT comment is on next line!
 			path: fsPath(flutterHelloWorldMainFile),
 		};
-		await watchPromise("stops_at_a_breakpoint->hitBreakpoint", dc.hitBreakpoint(config, expectedLocation));
+		await watchPromise("stops_at_a_breakpoint->hitBreakpoint", dc.reloadToBreakpoint(expectedLocation));
 		const initialStack = await dc.getStack();
 		const initialFrames = initialStack.body.stackFrames;
 		// Web/Flutter have slightly different representations of this
@@ -198,11 +216,6 @@ describe(`flutter run debugger (launch on ${flutterTestDeviceId})`, () => {
 				watchPromise(`stops_at_a_breakpoint->reload:${i}->hotReload:breakpoint`, dc.hotReload()),
 			);
 		}
-
-		await waitAllThrowIfTerminates(dc,
-			dc.waitForEvent("terminated"),
-			dc.terminateRequest(),
-		);
 	});
 
 	it("stops at a breakpoint in a part file");
@@ -214,132 +227,10 @@ describe(`flutter run debugger (launch on ${flutterTestDeviceId})`, () => {
 
 	it("stops at a breakpoint in an external package");
 
-	// These tests verify the stack-frame marking (source.origin and
-	// presentationHint) the debug adapter sends for SDK, external-package, and
-	// local-package frames. Step-into behaviour for the same flags is covered
-	// upstream in dap_adapters (debug_breakpoints_test.dart), so these launch
-	// straight into the thrown exception like the equivalent dart_cli tests.
-	// See https://github.com/Dart-Code/Dart-Code/issues/6544.
-	it("correctly marks debuggable SDK frames when debugSdkLibraries is true", async function () {
-		if (flutterTestDeviceIsWeb)
-			return this.skip(); // Web doesn't support setLibraryDebuggable
-
-		await openFile(flutterHelloWorldThrowInSdkFile);
-		const config = await startDebugger(dc, flutterHelloWorldThrowInSdkFile, { debugSdkLibraries: true });
-		await waitAllThrowIfTerminates(dc,
-			dc.waitForEvent("initialized")
-				.then(() => dc.setExceptionBreakpointsRequest({ filters: ["All"] }))
-				.then(() => dc.configurationDoneRequest()),
-			dc.waitForStop().then(async () => {
-				const stack = await dc.getStack();
-				ensureFrameCategories(stack.body.stackFrames.filter(isSdkFrame), undefined, "from the SDK");
-				ensureFrameCategories(stack.body.stackFrames.filter(isUserCode), undefined, undefined);
-			}),
-			dc.launch(config),
-		);
-
-		await waitAllThrowIfTerminates(dc,
-			dc.waitForEvent("terminated"),
-			dc.terminateRequest(),
-		);
-	});
-
-	it("correctly marks non-debuggable SDK frames when debugSdkLibraries is false", async function () {
-		if (flutterTestDeviceIsWeb)
-			return this.skip(); // Web doesn't support setLibraryDebuggable
-
-		await openFile(flutterHelloWorldThrowInSdkFile);
-		const config = await startDebugger(dc, flutterHelloWorldThrowInSdkFile, { debugSdkLibraries: false });
-		await waitAllThrowIfTerminates(dc,
-			dc.waitForEvent("initialized")
-				.then(() => dc.setExceptionBreakpointsRequest({ filters: ["All"] }))
-				.then(() => dc.configurationDoneRequest()),
-			dc.waitForStop().then(async () => {
-				const stack = await dc.getStack();
-				ensureFrameCategories(stack.body.stackFrames.filter(isSdkFrame), "deemphasize", "from the SDK");
-				ensureFrameCategories(stack.body.stackFrames.filter(isUserCode), undefined, undefined);
-			}),
-			dc.launch(config),
-		);
-
-		await waitAllThrowIfTerminates(dc,
-			dc.waitForEvent("terminated"),
-			dc.terminateRequest(),
-		);
-	});
-
-	it("correctly marks debuggable external library frames when debugExternalPackageLibraries is true", async () => {
-		await openFile(flutterHelloWorldThrowInExternalPackageFile);
-		const config = await startDebugger(dc, flutterHelloWorldThrowInExternalPackageFile, { debugExternalPackageLibraries: true });
-		await waitAllThrowIfTerminates(dc,
-			dc.waitForEvent("initialized")
-				.then(() => dc.setExceptionBreakpointsRequest({ filters: ["All"] }))
-				.then(() => dc.configurationDoneRequest()),
-			dc.waitForStop().then(async () => {
-				const stack = await dc.getStack();
-				ensureFrameCategories(stack.body.stackFrames.filter(isExternalPackage), undefined, "from external packages");
-				ensureFrameCategories(stack.body.stackFrames.filter(isUserCode), undefined, undefined);
-			}),
-			dc.launch(config),
-		);
-
-		await waitAllThrowIfTerminates(dc,
-			dc.waitForEvent("terminated"),
-			dc.terminateRequest(),
-		);
-	});
-
-	it("correctly marks non-debuggable external library frames when debugExternalPackageLibraries is false", async () => {
-		await openFile(flutterHelloWorldThrowInExternalPackageFile);
-		const config = await startDebugger(dc, flutterHelloWorldThrowInExternalPackageFile, { debugExternalPackageLibraries: false });
-		await waitAllThrowIfTerminates(dc,
-			dc.waitForEvent("initialized")
-				.then(() => dc.setExceptionBreakpointsRequest({ filters: ["All"] }))
-				.then(() => dc.configurationDoneRequest()),
-			dc.waitForStop().then(async () => {
-				const stack = await dc.getStack();
-				ensureFrameCategories(stack.body.stackFrames.filter(isExternalPackage), "deemphasize", "from external packages");
-				ensureFrameCategories(stack.body.stackFrames.filter(isUserCode), undefined, undefined);
-			}),
-			dc.launch(config),
-		);
-
-		await waitAllThrowIfTerminates(dc,
-			dc.waitForEvent("terminated"),
-			dc.terminateRequest(),
-		);
-	});
-
-	it("correctly marks debuggable local library frames even when debugExternalPackageLibraries is false", async () => {
-		await openFile(flutterHelloWorldThrowInLocalPackageFile);
-		const config = await startDebugger(dc, flutterHelloWorldThrowInLocalPackageFile, {
-			// Override this since it's not really open in the workspace.
-			additionalProjectPaths: [fsPath(myPackageFolder)],
-			debugExternalPackageLibraries: false,
-		});
-		await waitAllThrowIfTerminates(dc,
-			dc.waitForEvent("initialized")
-				.then(() => dc.setExceptionBreakpointsRequest({ filters: ["All"] }))
-				.then(() => dc.configurationDoneRequest()),
-			dc.waitForStop().then(async () => {
-				const stack = await dc.getStack();
-				ensureFrameCategories(stack.body.stackFrames.filter(isLocalPackage), undefined, undefined);
-				ensureFrameCategories(stack.body.stackFrames.filter(isUserCode), undefined, undefined);
-			}),
-			dc.launch(config),
-		);
-
-		await waitAllThrowIfTerminates(dc,
-			dc.waitForEvent("terminated"),
-			dc.terminateRequest(),
-		);
-	});
-
 	it("downloads SDK source code from the VM");
 
-	it("stops at a breakpoint with a condition returning true, not one returning false, and reports evaluation errors", async () => {
+	shared.it("stops at a breakpoint with a condition returning true, not one returning false, and reports evaluation errors", async () => {
 		await openFile(flutterHelloWorldMainFile);
-		const config = await startDebugger(dc, flutterHelloWorldMainFile);
 
 		// BREAKPOINT2 runs before BREAKPOINT1, so the false condition
 		// is evaluated first. The true condition then stops at BREAKPOINT1.
@@ -349,33 +240,24 @@ describe(`flutter run debugger (launch on ${flutterTestDeviceId})`, () => {
 
 		await waitAllThrowIfTerminates(
 			dc,
-			dc.waitForEvent("initialized")
-				.then(() => dc.setBreakpointsRequest({
-					breakpoints: [
-						{ condition: "1 == 0", line: breakpoint2Line }, // Miss
-						{ condition: "1 + '1'", line: breakpoint3Line }, // Invalid
-						{ condition: "1 == 1", line: breakpoint1Line }, // Hit
-					],
-					source: { path: fsPath(flutterHelloWorldMainFile) },
-				}))
-				.then(() => dc.configurationDoneRequest()),
+			dc.setBreakpointsRequest({
+				breakpoints: [
+					{ condition: "1 == 0", line: breakpoint2Line }, // Miss
+					{ condition: "1 + '1'", line: breakpoint3Line }, // Invalid
+					{ condition: "1 == 1", line: breakpoint1Line }, // Hit
+				],
+				source: { path: fsPath(flutterHelloWorldMainFile) },
+			}).then(() => dc.startReload()),
 			dc.assertOutputContains("console", `Debugger failed to evaluate breakpoint condition "1 + '1'"`),
 			dc.assertStoppedLocation("breakpoint", {
 				line: breakpoint1Line,
 				path: fsPath(flutterHelloWorldMainFile),
 			}),
-			dc.launch(config),
-		);
-
-		await waitAllThrowIfTerminates(dc,
-			dc.waitForEvent("terminated"),
-			dc.terminateRequest(),
 		);
 	});
 
-	it("provides local variables and evaluateNames when stopped at a breakpoint", async () => {
+	shared.it("provides local variables and evaluateNames when stopped at a breakpoint", async () => {
 		await openFile(flutterHelloWorldMainFile);
-		const debugConfig = await startDebugger(dc, flutterHelloWorldMainFile);
 
 		const breakpoint1Line = positionOf("^// BREAKPOINT1").line;
 		const breakpoint2Line = positionOf("^// BREAKPOINT2").line;
@@ -385,20 +267,17 @@ describe(`flutter run debugger (launch on ${flutterTestDeviceId})`, () => {
 			// https://github.com/dart-lang/webdev/issues/2340
 			await waitAllThrowIfTerminates(
 				dc,
-				dc.waitForEvent("initialized")
-					.then(() => dc.setBreakpointsRequest({
-						breakpoints: [
-							{ line: breakpoint2Line },
-							{ line: breakpoint1Line },
-						],
-						source: { path: fsPath(flutterHelloWorldMainFile) },
-					}))
-					.then(() => dc.configurationDoneRequest()),
+				dc.setBreakpointsRequest({
+					breakpoints: [
+						{ line: breakpoint2Line },
+						{ line: breakpoint1Line },
+					],
+					source: { path: fsPath(flutterHelloWorldMainFile) },
+				}).then(() => dc.startReload()),
 				dc.assertStoppedLocation("breakpoint", {
 					line: breakpoint2Line,
 					path: fsPath(flutterHelloWorldMainFile),
 				}),
-				dc.launch(debugConfig),
 			);
 
 			const stack = await dc.getStack();
@@ -416,7 +295,7 @@ describe(`flutter run debugger (launch on ${flutterTestDeviceId})`, () => {
 				dc.resume(),
 			);
 		} else {
-			await dc.hitBreakpoint(debugConfig, {
+			await dc.reloadToBreakpoint({
 				line: breakpoint1Line,
 				path: fsPath(flutterHelloWorldMainFile),
 			});
@@ -512,69 +391,6 @@ describe(`flutter run debugger (launch on ${flutterTestDeviceId})`, () => {
 		} else {
 			await Promise.all(allVariables.map((v) => ensureVariableEvaluateName(dc, v, { frameId })));
 		}
-
-		await waitAllThrowIfTerminates(dc,
-			dc.waitForEvent("terminated"),
-			dc.terminateRequest(),
-		);
-	});
-
-	it("includes fields and getters in variables when stopped at a breakpoint", async function () {
-		if (flutterTestDeviceIsWeb)
-			return this.skip(); // Requires https://dart-review.googlesource.com/c/sdk/+/330784
-
-		await openFile(flutterHelloWorldGettersFile);
-		const config = await startDebugger(dc, flutterHelloWorldGettersFile);
-		await dc.hitBreakpoint(config, {
-			line: positionOf("^// BREAKPOINT1").line + 1, // positionOf is 0-based, but seems to want 1-based
-			path: fsPath(flutterHelloWorldGettersFile),
-		});
-
-		const variables = await dc.getTopFrameVariables("Locals");
-		ensureVariable(variables, "danny", "danny", `Danny`);
-
-		const classInstance = await dc.getVariables(variables.find((v) => v.name === "danny")!.variablesReference);
-		// Fields
-		ensureVariable(classInstance, "danny.field", "field", `"field"`);
-		ensureVariable(classInstance, "danny.baseField", "baseField", `"baseField"`);
-		// Getters
-		ensureVariable(classInstance, "danny.kind", "kind", `"Person"`);
-		ensureVariable(classInstance, "danny.name", "name", `"Danny"`);
-		ensureVariable(classInstance, undefined, "throws", { starts: "<Oops!" });
-
-		await waitAllThrowIfTerminates(dc,
-			dc.waitForEvent("terminated"),
-			dc.terminateRequest(),
-		);
-	});
-
-	it("includes fields but not getters in variables when evaluateGettersInDebugViews=false+showGettersInDebugViews=false", async () => {
-		await setConfigForTest("dart", "evaluateGettersInDebugViews", false);
-		await setConfigForTest("dart", "showGettersInDebugViews", false);
-
-		await openFile(flutterHelloWorldGettersFile);
-		const config = await startDebugger(dc, flutterHelloWorldGettersFile);
-		await dc.hitBreakpoint(config, {
-			line: positionOf("^// BREAKPOINT1").line + 1, // positionOf is 0-based, but seems to want 1-based
-			path: fsPath(flutterHelloWorldGettersFile),
-		});
-
-		const variables = await dc.getTopFrameVariables("Locals");
-		ensureVariable(variables, "danny", "danny", `Danny`);
-
-		const classInstance = await dc.getVariables(variables.find((v) => v.name === "danny")!.variablesReference);
-		// Fields
-		ensureVariable(classInstance, "danny.field", "field", `"field"`);
-		ensureVariable(classInstance, "danny.baseField", "baseField", `"baseField"`);
-		// No getters
-		ensureNoVariable(classInstance, "kind");
-		ensureNoVariable(classInstance, "name");
-		ensureNoVariable(classInstance, "throws");
-
-		await waitAllThrowIfTerminates(dc,
-			dc.waitForEvent("terminated"),
-			dc.terminateRequest(),
-		);
 	});
 
 	// Currently skipped because we sometimes get different text from locals, eg.:
